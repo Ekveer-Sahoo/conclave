@@ -129,15 +129,18 @@ async function runOneChat(base: string, cwd: string, message: string): Promise<s
   assert.equal(res.status, 202);
   const { sessionId } = (await res.json()) as { sessionId: string };
   // Wait for the (fast, fake-provider-backed) council run to finish and durably persist events.
-  for (let i = 0; i < 100; i++) {
+  // Giving up quietly would leave the run in flight, and the next test to convene a council would
+  // be the one to fail, with a 409 that says nothing about this run.
+  let state: string | undefined;
+  for (let i = 0; i < 600; i++) {
     const statusRes = await fetch(`${base}/api/sessions/${sessionId}`);
     if (statusRes.status === 200) {
-      const { session } = (await statusRes.json()) as { session: { state?: string } };
-      if (session.state && !["running", "orphaned"].includes(session.state)) break;
+      ({ state } = ((await statusRes.json()) as { session: { state?: string } }).session);
+      if (state && !["running", "orphaned"].includes(state)) return sessionId;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  return sessionId;
+  assert.fail(`council run ${sessionId} had not finished after 60 s (last state: ${state ?? "unknown"})`);
 }
 
 test("restart recovery: durable messages survive a fresh server/process (queried straight from disk)", async () => {
@@ -583,14 +586,27 @@ test("graceful shutdown aborts an in-flight run instead of leaving it orphaned",
   const { sessionId } = (await chatRes.json()) as { sessionId: string };
 
   const { shutdownWebServer } = await import("../../dist/http/server.js");
-  await shutdownWebServer(server, 1000);
+  // The bound is only a ceiling: shutdown returns as soon as the aborted run has settled. It has to
+  // be generous, because a run cannot stop until the repository checks and worktree setup it is in
+  // the middle of have finished, and on a busy machine those alone take longer than a second. A run
+  // that outlives shutdown keeps this process's "a session is running" claim, and every later test
+  // that convenes a council is then refused with a 409.
+  await shutdownWebServer(server, 30_000);
 
   const registry = new SessionRegistry(registryPath);
+  let entry: ReturnType<SessionRegistry["get"]>;
   try {
-    const entry = registry.get(sessionId);
-    assert.ok(entry, "the session must still be registered/discoverable after shutdown");
+    entry = registry.get(sessionId);
   } finally {
     registry.close();
+  }
+  assert.ok(entry, "the session must still be registered/discoverable after shutdown");
+  const store = new EventStore(entry.dbPath);
+  try {
+    const types = store.replay(sessionId).map((event) => event.type);
+    assert.ok(types.includes("SessionCancelled"), `the aborted run must be recorded as cancelled before shutdown returns, got: ${types.join(", ")}`);
+  } finally {
+    store.close();
   }
 });
 

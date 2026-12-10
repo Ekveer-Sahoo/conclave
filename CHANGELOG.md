@@ -76,6 +76,13 @@ regression tests in `test/{session,seats,worktree}/regressions.test.ts` and alon
   heartbeat. Prune holds the session lock while it deletes a worktree.
 - Closing the terminal (SIGHUP) orphaned running seat processes; timed-out health probes and model
   listings left their process trees running.
+- Shutting the web server down with a council in flight left the timer that bounds the wait for it
+  pending, which held an embedding process open after shutdown had finished.
+- The full test run failed two HTTP tests whenever the machine was busy. The shutdown test gave an
+  aborted council one second to stop, but a council cannot stop until the repository checks and
+  worktree setup it is in the middle of have finished; while it was still finishing, the tests after
+  it were refused with a 409. That test now waits for the council to stop and checks it is recorded
+  as cancelled, and a test council that does not finish fails its own test instead of a later one.
 
 **Git and snapshots**
 - A folder inside an unrelated parent repository (a project under a dotfiles-managed home) ran on
@@ -102,6 +109,15 @@ regression tests in `test/{session,seats,worktree}/regressions.test.ts` and alon
   fired at once; a gateway URL ending in `/v1` became `/v1/v1`; Codex's config was misread (single
   quotes, profiles, commented headers, a seat's own `-c` flags); an empty `agy models` blocked every
   switch; seat ids like `toString` broke every run.
+- On a machine with RTK's Claude Code hook installed (`rtk hook claude`), every `ls`, `find`, `rg`
+  and `git status|diff|log|show` a Claude seat ran was denied: the hook rewrites `ls -la` to
+  `rtk ls -la` before Claude Code checks its allow rules, and only the unwrapped forms were granted.
+  One EXECUTE turn saw `ls` denied, concluded it could not work in the worktree, and wrote nothing.
+  Claude seats are now also granted `rtk <command>` for each allowlisted command (and `rtk pytest`,
+  RTK's form of `python3 -m pytest`), and such commands count as verification evidence. No blanket
+  `rtk` rule is granted, since `rtk proxy` runs anything. The allowlist itself is not extended:
+  commands outside it that RTK also rewrites (`cat` to `rtk read`, `grep` to `rtk grep`) are not
+  granted in their RTK form; seats read files with their file tools.
 
 **Security and privacy**
 - Seat health refresh (a billed call per CLI seat) was a GET any page could trigger with an `<img>`
