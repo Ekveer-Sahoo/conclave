@@ -76,6 +76,13 @@ regression tests in `test/{session,seats,worktree}/regressions.test.ts` and alon
   heartbeat. Prune holds the session lock while it deletes a worktree.
 - Closing the terminal (SIGHUP) orphaned running seat processes; timed-out health probes and model
   listings left their process trees running.
+- Shutting the web server down with a council in flight left the timer that bounds the wait for it
+  pending, which held an embedding process open after shutdown had finished.
+- The full test run failed two HTTP tests whenever the machine was busy. The shutdown test gave an
+  aborted council one second to stop, but a council cannot stop until the repository checks and
+  worktree setup it is in the middle of have finished; while it was still finishing, the tests after
+  it were refused with a 409. That test now waits for the council to stop and checks it is recorded
+  as cancelled, and a test council that does not finish fails its own test instead of a later one.
 
 **Git and snapshots**
 - A folder inside an unrelated parent repository (a project under a dotfiles-managed home) ran on

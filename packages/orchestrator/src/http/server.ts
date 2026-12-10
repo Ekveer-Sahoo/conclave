@@ -335,7 +335,14 @@ export async function shutdownWebServer(server: import("node:http").Server, time
   // few ticks to actually stop. Wait for it to settle — bounded, so a run that ignores the abort
   // signal can't hang shutdown forever — before anything below closes the store it was writing to.
   if (activeRunPromise) {
-    await Promise.race([activeRunPromise, new Promise((resolve) => setTimeout(resolve, timeoutMs))]);
+    // The bound's timer is cleared once the run settles: left pending, it would keep an embedding
+    // process (a test file, say) alive for the rest of timeoutMs after shutdown had already finished.
+    let bound: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([activeRunPromise, new Promise((resolve) => { bound = setTimeout(resolve, timeoutMs); })]);
+    } finally {
+      clearTimeout(bound);
+    }
   }
 
   for (const clients of sessionClients.values()) {
