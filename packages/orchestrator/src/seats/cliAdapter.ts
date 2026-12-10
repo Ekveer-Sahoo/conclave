@@ -348,7 +348,26 @@ const VERIFICATION_COMMAND_PREFIXES = [
   "python3 -m pytest",
 ];
 
-const AUDIT_ALLOWED_BASH = VERIFICATION_COMMAND_PREFIXES.flatMap((prefix) => [`Bash(${prefix})`, `Bash(${prefix} *)`]);
+/**
+ * The same commands as an operator's RTK hook hands them to Claude Code. RTK installs a global
+ * PreToolUse hook (`rtk hook claude`) that rewrites a seat's `ls -la` to `rtk ls -la`, `git status`
+ * to `rtk git status`, `python3 -m pytest` to `rtk pytest`, and so on, and Claude Code checks its
+ * allow rules against the rewritten command. Without these forms every `ls`, `find`, `rg` and
+ * `git status|diff|log|show` a Claude seat runs is denied on such a machine, and a seat that sees
+ * even `ls` denied tends to conclude it cannot work in the worktree at all.
+ *
+ * Each entry is `rtk` followed by a command that is already allowlisted (rtk runs that command and
+ * compacts its output), so this grants nothing new. A blanket `rtk` rule must never be added:
+ * `rtk proxy <anything>` runs any command.
+ */
+const RTK_REWRITTEN_PREFIXES = [...VERIFICATION_COMMAND_PREFIXES.map((prefix) => `rtk ${prefix}`), "rtk pytest"];
+
+const bashRules = (prefix: string): string[] => [`Bash(${prefix})`, `Bash(${prefix} *)`];
+
+const AUDIT_ALLOWED_BASH = VERIFICATION_COMMAND_PREFIXES.flatMap(bashRules);
+
+/** Claude Code is the only seat CLI that runs the operator's Claude Code hooks, so only it needs the RTK forms. */
+const CLAUDE_ALLOWED_BASH = [...AUDIT_ALLOWED_BASH, ...RTK_REWRITTEN_PREFIXES.flatMap(bashRules)];
 
 /** Grok Build takes one rule per `--allow`, in the same `Bash(<glob>)` syntax as Claude Code. */
 const GROK_ALLOW_ARGS = AUDIT_ALLOWED_BASH.flatMap((rule) => ["--allow", rule]);
@@ -381,10 +400,11 @@ const VERIFICATION_GUIDANCE =
   "use `python3 -m unittest` (or `python3 -m pytest`) against checked-in tests instead; `python3 -c` and " +
   "running arbitrary scripts are likewise denied.";
 
-/** Structural (whole-token) prefix match, not substring — "rg" must not match inside "argument". */
+/** Structural (whole-token) prefix match, not substring — "rg" must not match inside "argument".
+ * A seat that types the RTK form itself (`rtk git status`) ran the same verification command. */
 function isAllowlistedVerificationCommand(command: string): boolean {
   const trimmed = command.trim();
-  return VERIFICATION_COMMAND_PREFIXES.some((prefix) => trimmed === prefix || trimmed.startsWith(`${prefix} `));
+  return [...VERIFICATION_COMMAND_PREFIXES, ...RTK_REWRITTEN_PREFIXES].some((prefix) => trimmed === prefix || trimmed.startsWith(`${prefix} `));
 }
 
 /**
@@ -433,11 +453,11 @@ export function commandFor(seat: SeatConfig, prompt: string, mode: "audit" | "ex
       const outputArgs = streamCapture ? ["--output-format", "stream-json", "--verbose"] : ["--output-format", "json"];
       const claudePrompt = `${prompt}${VERIFICATION_GUIDANCE}`;
       return mode === "execute"
-        ? { command, args: ["-p", claudePrompt, ...outputArgs, "--json-schema", JSON_SCHEMA, "--permission-mode", "acceptEdits", "--allowedTools", ...AUDIT_ALLOWED_BASH, ...modelArgs] }
+        ? { command, args: ["-p", claudePrompt, ...outputArgs, "--json-schema", JSON_SCHEMA, "--permission-mode", "acceptEdits", "--allowedTools", ...CLAUDE_ALLOWED_BASH, ...modelArgs] }
         // Audits and votes must be read-only. The permission mode is pinned rather than inherited:
         // an operator's own default (e.g. "auto") would otherwise approve commands outside the
         // allowlist — including in-place edits of the worktree every seat is reading concurrently.
-        : { command, args: ["-p", claudePrompt, ...outputArgs, "--json-schema", JSON_SCHEMA, "--permission-mode", "dontAsk", "--tools", "Read,Glob,Grep,Bash", "--allowedTools", ...AUDIT_ALLOWED_BASH, ...modelArgs] };
+        : { command, args: ["-p", claudePrompt, ...outputArgs, "--json-schema", JSON_SCHEMA, "--permission-mode", "dontAsk", "--tools", "Read,Glob,Grep,Bash", "--allowedTools", ...CLAUDE_ALLOWED_BASH, ...modelArgs] };
     }
     case "codex":
       return { command, args: ["exec", "--sandbox", "read-only", "--color", "never", "--json", ...modelArgs, `${prompt}${VERIFICATION_GUIDANCE}${CODEX_JSON_INSTRUCTION}`] };

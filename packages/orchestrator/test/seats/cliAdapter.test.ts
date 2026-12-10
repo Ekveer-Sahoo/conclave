@@ -81,6 +81,20 @@ test("parseCommandCaptures drops commands not on the verification allowlist", ()
   assert.equal(captures.length, 0);
 });
 
+test("parseCommandCaptures records an allowlisted command typed in its RTK form, but not other rtk commands", () => {
+  const use = (id: string, command: string) =>
+    line({ type: "assistant", message: { content: [{ type: "tool_use", id, name: "Bash", input: { command } }] } });
+  const ok = (id: string) =>
+    line({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: false, content: "ok" }] } });
+  const stdout = [use("toolu_r1", "rtk git status"), ok("toolu_r1"), use("toolu_r2", "rtk proxy rm -rf /tmp/scratch"), ok("toolu_r2"), use("toolu_r3", "rtk pytest -q"), ok("toolu_r3")].join("\n");
+
+  const captures = parseCommandCaptures(stdout, []);
+  assert.deepEqual(captures.map(({ command, result }) => ({ command, result })), [
+    { command: "rtk git status", result: "PASS" },
+    { command: "rtk pytest -q", result: "PASS" },
+  ]);
+});
+
 test("parseCommandCaptures redacts secrets and truncates long output", () => {
   const longOutput = `token=sk-abcdefghijklmnopqrstuvwx ${"x".repeat(4100)}`;
   const stdout = [
@@ -158,6 +172,22 @@ test("claude audits and votes pin a read-only permission mode instead of inherit
   assert.ok(audit.includes("Read,Glob,Grep,Bash"), "no Edit/Write tools in an audit");
   const execute = commandFor(claude, "p", "execute").args;
   assert.equal(execute[execute.indexOf("--permission-mode") + 1], "acceptEdits");
+});
+
+test("claude seats are granted the allowlisted commands as an operator's RTK hook rewrites them, and nothing broader", () => {
+  const claude = { id: "claude", label: "Claude", adapter: "cli" as const, cliCommand: "claude", role: "ARCHITECTURE" as const, temperature: 0.2, maxTokens: 100, timeoutMs: 1000, enabled: true, tier: "standard" as const };
+  for (const mode of ["audit", "execute"] as const) {
+    const rules = commandFor(claude, "p", mode).args.filter((arg) => arg.startsWith("Bash("));
+    // `ls -la` reaches Claude Code's permission check as `rtk ls -la`, `python3 -m pytest` as `rtk pytest`.
+    for (const rule of ["Bash(ls *)", "Bash(rtk ls)", "Bash(rtk ls *)", "Bash(rtk git status)", "Bash(rtk git diff *)", "Bash(rtk git log *)", "Bash(rtk git show *)", "Bash(rtk find *)", "Bash(rtk rg *)", "Bash(rtk pytest *)"]) {
+      assert.ok(rules.includes(rule), `${mode}: ${rule}`);
+    }
+    for (const rule of rules.filter((r) => r.startsWith("Bash(rtk"))) {
+      const unwrapped = rule === "Bash(rtk pytest)" || rule === "Bash(rtk pytest *)" ? rule.replace("rtk pytest", "python3 -m pytest") : rule.replace("Bash(rtk ", "Bash(");
+      assert.ok(rules.includes(unwrapped), `${mode}: ${rule} must wrap a command that is itself allowlisted`);
+    }
+    assert.ok(!rules.some((r) => /^Bash\(rtk( \*|\*)?\)$/.test(r) || r.startsWith("Bash(rtk proxy")), "no blanket rtk grant: `rtk proxy` runs any command");
+  }
 });
 
 test("a permission denial is recorded as a DENIED command but does not void the seat's verdict", async () => {

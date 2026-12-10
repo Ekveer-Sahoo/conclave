@@ -102,6 +102,15 @@ regression tests in `test/{session,seats,worktree}/regressions.test.ts` and alon
   fired at once; a gateway URL ending in `/v1` became `/v1/v1`; Codex's config was misread (single
   quotes, profiles, commented headers, a seat's own `-c` flags); an empty `agy models` blocked every
   switch; seat ids like `toString` broke every run.
+- On a machine with RTK's Claude Code hook installed (`rtk hook claude`), every `ls`, `find`, `rg`
+  and `git status|diff|log|show` a Claude seat ran was denied: the hook rewrites `ls -la` to
+  `rtk ls -la` before Claude Code checks its allow rules, and only the unwrapped forms were granted.
+  One EXECUTE turn saw `ls` denied, concluded it could not work in the worktree, and wrote nothing.
+  Claude seats are now also granted `rtk <command>` for each allowlisted command (and `rtk pytest`,
+  RTK's form of `python3 -m pytest`), and such commands count as verification evidence. No blanket
+  `rtk` rule is granted, since `rtk proxy` runs anything. The allowlist itself is not extended:
+  commands outside it that RTK also rewrites (`cat` to `rtk read`, `grep` to `rtk grep`) are not
+  granted in their RTK form; seats read files with their file tools.
 
 **Security and privacy**
 - Seat health refresh (a billed call per CLI seat) was a GET any page could trigger with an `<img>`
