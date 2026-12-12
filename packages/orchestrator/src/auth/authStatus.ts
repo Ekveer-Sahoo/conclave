@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import type { SeatConfig } from "@conclave/core";
-import { cliKind, commandFor, killProcessTree, seatCliOptions, timerMs } from "../seats/cliAdapter.js";
+import { cliKind, commandFor, killProcessTree, seatCliOptions, seatEnv, timerMs } from "../seats/cliAdapter.js";
 import { xeniaAuthHeaders, xeniaBaseUrl } from "../seats/xeniaAdapter.js";
 
 /**
@@ -40,7 +40,8 @@ async function checkCliSeatHealth(seat: SeatConfig, cwd: string, timeoutMs: numb
   return await new Promise((resolve) => {
     // Detached, like a seat run, so a timeout can kill the CLI's whole process tree: a wrapper's
     // child left running would keep making the (billed) call and keep this process alive.
-    const child = spawn(command, healthProbeArgs(seat), { cwd, stdio: ["ignore", "pipe", "pipe"], env: process.env, detached: process.platform !== "win32" });
+    // The same environment a run gives the seat, so the probe checks what a council will use.
+    const child = spawn(command, healthProbeArgs(seat), { cwd, stdio: ["ignore", "pipe", "pipe"], env: seatEnv(seat), detached: process.platform !== "win32" });
     let output = ""; let settled = false;
     const finish = (status: Omit<SeatAuthStatus, "seat" | "adapter" | "cliCommand" | "loginHint">) => {
       if (settled) return; settled = true; clearTimeout(timer);

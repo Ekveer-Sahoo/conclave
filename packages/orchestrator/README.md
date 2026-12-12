@@ -263,6 +263,18 @@ Each seat's `adapter` selects how it is invoked:
 
 A council can mix adapters, e.g. the `claude` CLI seat plus Xenia reviewers from `DEFAULT_SEATS`.
 
+Only the executor (Claude) may change the worktree. Audits, votes and verifications are told they are
+read-only, and Conclave also checks: it compares the worktree before and after every read-only call,
+undoes anything a seat changed, and names the seat in the session's timeline, so none of it reaches
+the ratified work. (Gitignored files are outside that check, and are never committed either.)
+
+A Grok Build seat runs without your Claude Code and Cursor setup: Conclave starts it with the
+`GROK_CLAUDE_*_ENABLED` and `GROK_CURSOR_*_ENABLED` switches off, so your hooks, MCP servers, skills
+and rules from those tools don't load into a council seat (your own Grok sessions are unaffected). Grok
+still loads its own installed plugins and the skills in `~/.agents/skills`; hide those from Grok in
+`~/.grok/config.toml` (`[skills] ignore`, `[plugins] disabled`) if you don't want them in seats. Its
+default timeout is 10 minutes: Grok 4.7 audits take a minute or more.
+
 ### Switching models
 
 Every seat's model can be changed without editing JSON, and every change can be tried first:

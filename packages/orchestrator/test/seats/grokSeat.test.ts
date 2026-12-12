@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { DEFAULT_CLI_SEATS, type SeatConfig } from "@conclave/core";
-import { cliKind, commandFor, extractProviderUsage, extractReportedModel, invokeCliSeat, parseCommandCaptures, VERDICT_JSON_SCHEMA } from "../../dist/seats/cliAdapter.js";
-import { healthProbeArgs } from "../../dist/auth/authStatus.js";
+import { cliKind, commandFor, extractProviderUsage, extractReportedModel, GROK_ISOLATION_ENV, invokeCliSeat, parseCommandCaptures, seatEnv, VERDICT_JSON_SCHEMA } from "../../dist/seats/cliAdapter.js";
+import { healthProbeArgs, probeSeatModel } from "../../dist/auth/authStatus.js";
 import { modelCatalog, parseGrokModels } from "../../dist/seats/modelCatalog.js";
 
 const fixture = (name: string) => readFileSync(fileURLToPath(new URL(`../fixtures/${name}`, import.meta.url)), "utf8");
@@ -142,4 +142,42 @@ test("a grok seat end to end: its verdict comes from structured_output and its u
   assert.equal(outcome.verdict.overall_verdict, "APPROVE");
   assert.equal(outcome.model, "grok-4.7");
   assert.deepEqual(outcome.usage, { promptTokens: 100, completionTokens: 20, cachedInputTokens: 50, costUsd: 0.02, source: "grok_envelope" });
+});
+
+test("audits are told they are read-only and must not write a test; only the executor may add one", () => {
+  for (const seat of [grok(), { ...grok(), id: "claude", cliCommand: "claude" }, { ...grok(), id: "codex", cliCommand: "codex" }] as SeatConfig[]) {
+    const auditPrompt = commandFor(seat, "review this", "audit").args.find((arg) => arg.startsWith("review this"))!;
+    assert.match(auditPrompt, /read-only review: do not create, edit, move or delete any file/, seat.id);
+    assert.doesNotMatch(auditPrompt, /add or use a checked-in test file/, seat.id);
+  }
+  const executePrompt = commandFor({ ...grok(), id: "claude", cliCommand: "claude" }, "do it", "execute").args.find((arg) => arg.startsWith("do it"))!;
+  assert.match(executePrompt, /add or use a checked-in test file/);
+});
+
+/** A stand-in `grok` that reports, as its verdict, whether it was started with the isolation switches. */
+function isolationReportingGrok(): string {
+  const dir = mkdtempSync(join(tmpdir(), "conclave-grok-env-"));
+  const bin = join(dir, "grok");
+  writeFileSync(bin, `#!/usr/bin/env node
+const keys = ${JSON.stringify(Object.keys(GROK_ISOLATION_ENV))};
+const isolated = keys.every((key) => process.env[key] === "0");
+if (process.argv.includes("plain")) { console.log(isolated ? "OK" : "NOT ISOLATED"); process.exit(0); }
+const verdict = { seat: "grok", findings: [], overall_verdict: "APPROVE", verdict_reasoning: isolated ? "isolated" : "inherited the operator's setup" };
+console.log(JSON.stringify({ type: "result", subtype: "success", structured_output: verdict, usage: { input_tokens: 1, output_tokens: 1 } }));
+`);
+  chmodSync(bin, 0o755);
+  return bin;
+}
+
+test("grok seats run without the operator's Claude Code and Cursor hooks, MCP servers, skills and rules", async () => {
+  assert.deepEqual(Object.keys(GROK_ISOLATION_ENV).sort(), [
+    "GROK_CLAUDE_AGENTS_ENABLED", "GROK_CLAUDE_HOOKS_ENABLED", "GROK_CLAUDE_MCPS_ENABLED", "GROK_CLAUDE_RULES_ENABLED", "GROK_CLAUDE_SKILLS_ENABLED",
+    "GROK_CURSOR_AGENTS_ENABLED", "GROK_CURSOR_HOOKS_ENABLED", "GROK_CURSOR_MCPS_ENABLED", "GROK_CURSOR_RULES_ENABLED", "GROK_CURSOR_SKILLS_ENABLED",
+  ]);
+  const bin = isolationReportingGrok();
+  const outcome = await invokeCliSeat({ seat: grok({ cliCommand: bin }), prompt: "p", cwd: tmpdir() });
+  assert.equal(outcome.verdict.verdict_reasoning, "isolated");
+  const probe = await probeSeatModel(grok({ cliCommand: bin }), undefined, tmpdir());
+  assert.equal(probe.healthy, true, "the health probe runs the seat exactly as a council would");
+  assert.equal(seatEnv({ id: "claude", cliCommand: "claude" }).GROK_CLAUDE_HOOKS_ENABLED, process.env.GROK_CLAUDE_HOOKS_ENABLED, "other CLIs keep the operator's environment as it is");
 });

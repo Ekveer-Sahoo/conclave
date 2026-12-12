@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DEFAULT_CLI_SEATS, type Finding, type Phase, type SeatConfig, type StoredEvent, type Verdict } from "@conclave/core";
@@ -33,6 +33,8 @@ import {
   commitAndRemoveWorktree,
   computeDiff,
   computeTreeHash,
+  diffTrees,
+  restoreTree,
   createWorktree,
   listWorktreeFiles,
   type WorktreeHandle,
@@ -602,6 +604,49 @@ async function runSessionCore(ctx: {
     return `\n\nDisputes already settled by a human arbiter. Treat those claims as decided: do not re-raise a DISMISSED claim, and an UPHELD one must actually be resolved. A different problem in the same file is not settled by them.\n${items.join("\n")}`;
   };
 
+  /**
+   * The worktree's tree hash as last seen. Only the executor changes the worktree on purpose, so
+   * between its turns one hash serves every read-only call; invokeExecutor forgets it.
+   */
+  let knownTree: string | undefined;
+  const currentTree = async (): Promise<string> => (knownTree ??= await computeTreeHash(worktreePath));
+
+  /**
+   * Audits, votes and verifications are read-only: every seat reads the same worktree, and whatever
+   * one leaves in it would be committed with the ratified work without anyone reviewing it. Anything
+   * a read-only call changed is put back, and the seats that were running when each file changed are
+   * named. (Gitignored files are outside the tree and not checked; they are never committed either.)
+   */
+  const keepReadOnly = async (phase: Phase, round: number, before: string, calls: Array<{ seat: string; startedAt: number; endedAt: number }>) => {
+    const after = await computeTreeHash(worktreePath);
+    knownTree = after;
+    if (after === before || calls.length === 0) return;
+    const changes = await diffTrees(worktreePath, before, after);
+    // A file's last write falls inside the call that made it. A removed file leaves no time to read,
+    // so it implicates every seat in the call; seats running side by side may share the blame.
+    const SLACK_MS = 25;
+    const blamed = new Set<string>();
+    for (const change of changes) {
+      const writtenAt = change.change === "deleted" ? undefined : await stat(join(worktreePath, change.path)).then((info) => info.mtimeMs, () => undefined);
+      const running = writtenAt === undefined ? calls : calls.filter((call) => call.startedAt - SLACK_MS <= writtenAt && writtenAt <= call.endedAt + SLACK_MS);
+      for (const call of running.length > 0 ? running : calls) blamed.add(call.seat);
+    }
+    await restoreTree(worktreePath, before, changes);
+    knownTree = await computeTreeHash(worktreePath);
+    const restored = knownTree === before;
+    const files = changes.map((change) => `${change.change === "added" ? "+" : change.change === "deleted" ? "-" : "~"}${change.path}`);
+    const who = [...blamed].sort();
+    emit({
+      kind: "system",
+      phase,
+      round,
+      message:
+        `${phase.replaceAll("_", " ")} is read-only, but ${who.length === 1 ? who[0] : `one of ${who.join(", ")}`} changed the worktree ` +
+        `(${files.slice(0, 10).join(", ")}${files.length > 10 ? `, and ${files.length - 10} more` : ""}). ` +
+        (restored ? "The change was undone, so none of it reaches the ratified work." : "Conclave could not fully undo it: inspect the worktree before trusting this session."),
+    });
+  };
+
   /** Fans a prompt out to every active seat and records everything each one produced. */
   const fanOut = async (phase: Phase, round: number, prompt: string): Promise<CouncilRound> => {
     // Checked before anything is spent: a council that has already lost its quorum, or its budget,
@@ -611,17 +656,21 @@ async function runSessionCore(ctx: {
     const activeSeats = seats.filter((seat) => activeSeatIds.has(seat.id));
     const repoContext = await repoContextFor(phase, activeSeats);
     const fullPrompt = framed(prompt);
+    const before = await currentTree();
     const settled = await Promise.all(
       activeSeats.map(async (seat) => {
         const started = performance.now();
+        const startedAt = Date.now();
         try {
           const outcome = await invokeSeat({ seat, prompt: fullPrompt, cwd: worktreePath, signal, repoContext });
-          return { ok: true as const, outcome, latencyMs: elapsedMs(started) };
+          return { ok: true as const, outcome, latencyMs: elapsedMs(started), startedAt, endedAt: Date.now() };
         } catch (error) {
-          return { ok: false as const, error, latencyMs: elapsedMs(started) };
+          return { ok: false as const, error, latencyMs: elapsedMs(started), startedAt, endedAt: Date.now() };
         }
       }),
     );
+    // Every seat in a fan-out only reads; even an interrupted one must leave the worktree as it was.
+    await keepReadOnly(phase, round, before, settled.map((call, index) => ({ seat: activeSeats[index]!.id, startedAt: call.startedAt, endedAt: call.endedAt })));
     if (signal.aborted) {
       // Interrupted mid-flight, not genuinely concluded: leave the phase open (no PhaseExited) so
       // a resume restarts this exact round rather than burning it. What the calls already cost is
@@ -682,6 +731,9 @@ async function runSessionCore(ctx: {
     } catch (error) {
       if (error instanceof CliInvocationError && error.usage) recordSpend(correlationId, claude, phase, round, error.usage, elapsedMs(started));
       throw error;
+    } finally {
+      // The executor edits the worktree (even a failed turn may have), so its last known tree is stale.
+      knownTree = undefined;
     }
     const { verdict, usage, commandRuns, model } = outcome;
     emit({ kind: "seat", seat: claude.id, phase, round, verdict, message: verdict.verdict_reasoning });
@@ -796,11 +848,16 @@ async function runSessionCore(ctx: {
       ].join("\n");
       const correlationId = randomUUID();
       const started = performance.now();
+      const startedAt = Date.now();
       let outcome: SeatOutcome;
       const fullPrompt = framed(prompt);
+      // A verification runs a test, never writes one: the tree is still `treeHash` (nothing else runs
+      // during deliberation), and is put back to it whatever the verifier did.
+      const verifyReadOnly = () => keepReadOnly(phase, round, treeHash, [{ seat: verifier.id, startedAt, endedAt: Date.now() }]);
       try {
         outcome = await invokeSeat({ seat: verifier, prompt: fullPrompt, cwd: worktreePath, mode: "audit", findingId, signal });
       } catch (error) {
+        await verifyReadOnly();
         if (error instanceof CliInvocationError && error.usage) recordSpend(correlationId, verifier, phase, round, error.usage, elapsedMs(started));
         if (signal.aborted || error instanceof CliCancelledError) throw error;
         // A failed verification is missing evidence, not a failed council seat: record it as
@@ -812,6 +869,7 @@ async function runSessionCore(ctx: {
         checkBudget();
         continue;
       }
+      await verifyReadOnly();
       const { verdict, usage, commandRuns, model } = outcome;
       emit({ kind: "seat", seat: verifier.id, phase, round, verdict, message: `Verifying ${findingId}: ${verdict.verdict_reasoning}` });
       store.append(sessionId, { type: "SeatInvoked", payload: { correlationId, seat: verifier.id, phase, round, verdict, status: "OK", requestedModel: requestedModelOf(verifier), model } });
@@ -845,7 +903,7 @@ async function runSessionCore(ctx: {
    */
   const deliberate = async (phase: Phase, round: number): Promise<PhaseSignal> => {
     const settledByHuman = humanRulings(currentProjection());
-    const treeHash = await computeTreeHash(worktreePath);
+    const treeHash = await currentTree();
     const decisions: ArbitrationDecision[] = [];
     let verificationAllowance = MAX_VERIFICATIONS_PER_DELIBERATION;
     for (const contention of openContentions) {
