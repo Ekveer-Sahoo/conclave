@@ -1,6 +1,6 @@
 {
   "name": "@conclave/core",
-  "version": "0.1.0",
+  "version": "0.1.4",
   "description": "Domain schemas and shared types for Conclave: roles, seats, findings/verdicts, and the EventEnvelope union. No I/O.",
   "license": "MIT",
   "private": true,

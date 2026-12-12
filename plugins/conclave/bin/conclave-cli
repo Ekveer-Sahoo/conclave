@@ -40,7 +40,7 @@ done
 cat >&2 <<EOF
 conclave-cli: could not find the Conclave ${mode}.
 Install it with one of:
-  npm install -g ./conclave-core-0.1.0.tgz ./conclave-orchestrator-0.1.0.tgz
+  npm install -g ./conclave-core-0.1.4.tgz ./conclave-orchestrator-0.1.4.tgz
   export CONCLAVE_REPO=/path/to/conclave   (after: pnpm install && pnpm build)
   export CONCLAVE_BIN=/path/to/conclave
 EOF

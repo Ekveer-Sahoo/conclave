@@ -13,7 +13,7 @@ command, so npm resolves the orchestrator's dependency on the core package from 
 it:
 
 ```bash
-npm install -g ./conclave-core-0.1.0.tgz ./conclave-orchestrator-0.1.0.tgz
+npm install -g ./conclave-core-0.1.4.tgz ./conclave-orchestrator-0.1.4.tgz
 ```
 
 Requires Node.js 24 or later. `better-sqlite3` is a native module; npm downloads a prebuilt binary

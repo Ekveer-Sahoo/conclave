@@ -4,6 +4,8 @@ All notable changes to Conclave are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-12
+
 ### Added
 
 - **Grok Build seat** (`grok`, xAI's Grok Build CLI) in the default CLI council, judging SECURITY.

@@ -1,6 +1,6 @@
 {
   "name": "conclave",
-  "version": "0.1.0",
+  "version": "0.1.4",
   "description": "Convene a multi-model council (Claude, Codex, Antigravity, Grok Build, gateway seats) to plan, audit, arbitrate, and ratify coding work from inside Claude Code.",
   "author": {
     "name": "Conclave Contributors"

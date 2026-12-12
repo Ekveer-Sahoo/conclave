@@ -1,6 +1,6 @@
 {
   "name": "conclave",
-  "version": "0.1.0",
+  "version": "0.1.4",
   "description": "Event-sourced multi-model council for reviewing, planning, and executing coding work.",
   "license": "MIT",
   "private": true,

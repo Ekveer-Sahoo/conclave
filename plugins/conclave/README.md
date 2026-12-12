@@ -20,7 +20,7 @@ The marketplace entry lives at the repository root in `.claude-plugin/marketplac
 1. Install Conclave itself (Node.js 24+), either globally from the release tarballs:
 
    ```bash
-   npm install -g ./conclave-core-0.1.0.tgz ./conclave-orchestrator-0.1.0.tgz
+   npm install -g ./conclave-core-0.1.4.tgz ./conclave-orchestrator-0.1.4.tgz
    ```
 
    or build this checkout (`pnpm install && pnpm build`).
