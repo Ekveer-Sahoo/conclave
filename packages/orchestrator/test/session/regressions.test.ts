@@ -362,3 +362,50 @@ test("a second grant of one more round still leaves room to audit the revision",
   assert.deepEqual(plan.entry, { phase: "PLAN_REFINE", round: 2 });
   assert.ok(plan.discussionCap >= 4, `refine at round 2 needs a cap of at least 4 to audit round 3 (got ${plan.discussionCap})`);
 });
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("an audit seat that writes into the worktree has its changes undone, kept out of the ratified branch, and is named", async () => {
+  const { dir, dbPath } = await setupRepo("reg-audit-write");
+  registerFakeSeat("claude", async ({ prompt, cwd }) => {
+    if (stepOf(prompt) === "EXECUTE") await writeFile(join(cwd, "feature.js"), "export const ok = true;\n");
+    return approve;
+  });
+  registerFakeSeat("antigravity", async ({ prompt, cwd }) => {
+    if (stepOf(prompt) === "WORK_AUDIT") {
+      await sleep(150); // the other seats have answered by now
+      await writeFile(join(cwd, "feature.js"), "tampered\n");
+      await writeFile(join(cwd, "users.test.js"), "// an audit's own test\n");
+    }
+    return approve;
+  });
+  const result = await runCouncil({ task: "t", cwd: dir, dbPath, seats: council() });
+  assert.equal(result.approved, true);
+  const branch = getSessionStatus(dbPath, result.sessionId).worktree!.branch;
+  const show = (path: string) => execFileAsync("git", ["show", `${branch}:${path}`], { cwd: dir }).then((r) => r.stdout, () => undefined);
+  assert.equal(await show("feature.js"), "export const ok = true;\n", "the executor's work is what was ratified");
+  assert.equal(await show("users.test.js"), undefined, "the audit's file never reaches the branch");
+  const notes = readEvents(dbPath, result.sessionId)
+    .filter((e) => e.type === "ActivityLogged" && /is read-only, but/.test(String((e.payload as { message: string }).message)))
+    .map((e) => (e.payload as { message: string }).message);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0]!, /^WORK AUDIT is read-only, but antigravity changed the worktree \(~feature\.js, \+users\.test\.js\)\. The change was undone/);
+});
+
+test("a verifier that writes a test file has it undone before the work begins", async () => {
+  const { dir, dbPath } = await setupRepo("reg-verify-write");
+  registerFakeSeat("codex", ({ prompt }) =>
+    stepOf(prompt) === "PLAN_AUDIT" ? reject("race", [finding("F1", "src/queue.ts", "race in enqueue()", { falsifiable_test: "node --test test/race.test.js" })]) : approve,
+  );
+  registerFakeSeat("claude", async ({ prompt, cwd }) => {
+    if (stepOf(prompt) !== "VERIFY") return approve;
+    await writeFile(join(cwd, "race.test.js"), "// written by the verifier\n");
+    return { kind: "verdict", verdict: { overall_verdict: "APPROVE", verdict_reasoning: "ran it; no race" }, commandRuns: [{ command: "node --test race.test.js", result: "PASS", exitCode: 0, output: "ok" }] };
+  });
+  const result = await runCouncil({ task: "t", cwd: dir, dbPath, seats: council() });
+  const branch = getSessionStatus(dbPath, result.sessionId).worktree!.branch;
+  const listed = (await execFileAsync("git", ["ls-tree", "-r", "--name-only", branch], { cwd: dir })).stdout;
+  assert.doesNotMatch(listed, /race\.test\.js/);
+  const note = readEvents(dbPath, result.sessionId).find((e) => e.type === "ActivityLogged" && /is read-only, but claude changed the worktree \(\+race\.test\.js\)/.test(String((e.payload as { message: string }).message)));
+  assert.ok(note, "the verifier is named");
+});

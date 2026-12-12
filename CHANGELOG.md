@@ -11,12 +11,30 @@ All notable changes to Conclave are documented in this file.
   verdict, usage, cost and answering model come from Grok's own envelope. Audits are pinned
   read-only: no edit tools, `dontAsk` (deny-by-default) commands with the same verification
   allowlist as Claude, `touch`/`mkdir` denied, and the read-only sandbox. Its shell calls are
-  captured as verification evidence, so it can also run falsifiable tests. `doctor`, `seats models`
+  captured as verification evidence, so it can also run falsifiable tests. It runs without the
+  operator's Claude Code and Cursor hooks, MCP servers, skills and rules (Grok's compatibility
+  switches are off for seat processes), with a 10-minute timeout. `doctor`, `seats models`
   (`grok models`), `seats test` and the web UI know it.
 - `conclave seats add <seat>` adds a built-in seat missing from a saved `seat-config.json`, so an
   existing install can pick up a seat added after it was configured (`conclave seats add grok`).
 
 ### Fixed
+
+**Read-only audits and the Grok seat** (found by checking the Grok seat against a live audit)
+- A read-only audit wrote into the worktree: Grok Build, told by Conclave's verification guidance to
+  "add or use a checked-in test file", created one with a shell redirect its permission check let
+  through. Only the executor is now told it may add tests; audits, votes and verifications are told
+  they are read-only. And Conclave compares the worktree before and after every read-only call,
+  undoes whatever changed, and names the seat that made the change, so nothing an audit leaves
+  behind can reach the ratified branch, whichever CLI a seat runs.
+- A Grok seat loaded the operator's whole Claude Code setup: nine MCP servers started on every call,
+  the operator's hooks rewrote its commands (RTK) and recorded its activity, and 288 skills crowded
+  its context. Grok's Claude and Cursor compatibility is now switched off for seat processes (and the
+  health probe), leaving the operator's own Grok sessions untouched.
+- Grok's 2-minute seat timeout ended a Grok 4.7 audit before it answered; the default is now 10
+  minutes.
+- Hashing the worktree (for evidence, audit checks and the diff) re-hashed every file in the
+  repository each time; it now starts from the worktree's own index, so only changed files are read.
 
 Found by a five-agent bug hunt (event log and engine; council driver; seats and CLI; HTTP server
 and git; web UI): 92 findings, each reproduced (or traced in the code) before it was fixed, with

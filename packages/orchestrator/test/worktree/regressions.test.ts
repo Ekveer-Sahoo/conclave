@@ -13,8 +13,10 @@ import {
   computeTreeHash,
   createSnapshotRepository,
   createWorktree,
+  diffTrees,
   escapingSymlinks,
   inspectRepository,
+  restoreTree,
 } from "../../src/worktree/worktree.ts";
 
 // Regression tests for defects found by the multi-agent bug hunt. Each one failed before its fix.
@@ -166,4 +168,31 @@ test("a folder a parent repository neither tracks nor contains is run as a snaps
   const root = await inspectRepository(home);
   assert.equal(root.useRepository, true, "the repository itself still runs as a repository");
   await rm(join(home, "projects"), { recursive: true, force: true });
+});
+
+test("a worktree is put back to an earlier tree exactly: added files removed, changed and deleted ones restored", async () => {
+  const repo = await mkdtemp(join(tmpdir(), "conclave-reg-restore-"));
+  await git(["init", "-q"], repo);
+  await writeFile(join(repo, "keep.js"), "keep\n");
+  await writeFile(join(repo, "gone.js"), "gone\n");
+  await writeFile(join(repo, "*.js"), "a file literally named *.js\n");
+  await git(["add", "-A"], repo);
+  await git([...identity, "commit", "-q", "-m", "i"], repo);
+  const base = (await git(["rev-parse", "HEAD"], repo)).trim();
+  const worktree = await createWorktree(repo, uniqueId(), base);
+  try {
+    const before = await computeTreeHash(worktree.path);
+    await writeFile(join(worktree.path, "keep.js"), "changed\n");
+    await rm(join(worktree.path, "gone.js"));
+    await writeFile(join(worktree.path, "*.js"), "changed too\n");
+    await writeFile(join(worktree.path, "new.js"), "new\n");
+    const changes = await diffTrees(worktree.path, before, await computeTreeHash(worktree.path));
+    assert.deepEqual(changes.map((c) => [c.path, c.change]).sort(), [["*.js", "modified"], ["gone.js", "deleted"], ["keep.js", "modified"], ["new.js", "added"]]);
+    await restoreTree(worktree.path, before, changes);
+    assert.equal(await computeTreeHash(worktree.path), before);
+    assert.equal(await readFile(join(worktree.path, "*.js"), "utf8"), "a file literally named *.js\n");
+    assert.equal(await git(["status", "--porcelain"], worktree.path), "", "the index was never touched");
+  } finally {
+    await git(["worktree", "remove", "--force", worktree.path], repo).catch(() => undefined);
+  }
 });

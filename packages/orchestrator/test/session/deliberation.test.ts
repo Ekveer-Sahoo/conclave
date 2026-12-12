@@ -15,9 +15,11 @@ async function initRepo(dir: string): Promise<void> {
   await execFileAsync("git", ["-c", "user.name=Test", "-c", "user.email=test@local", "commit", "--allow-empty", "-q", "-m", "init"], { cwd: dir });
 }
 
+// The providers answer at once; the timeout only matters on a busy machine, where a tight one failed
+// these tests for reasons that have nothing to do with deliberation.
 const seatCfg = (id: string, provider: string): SeatConfig => ({
   id, label: id, adapter: "cli", cliCommand: process.execPath, cliArgsTemplate: [provider, id, "{prompt}"],
-  role: "CORRECTNESS", temperature: 0.2, maxTokens: 100, timeoutMs: 10_000, enabled: true, tier: "standard",
+  role: "CORRECTNESS", temperature: 0.2, maxTokens: 100, timeoutMs: 30_000, enabled: true, tier: "standard",
 });
 
 const payloads = <T>(events: StoredEvent[], type: string): T[] =>

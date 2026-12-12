@@ -117,15 +117,28 @@ export async function computeTreeHash(worktreePath: string): Promise<string> {
   const scratchIndex = join(tmpdir(), `conclave-index-${randomUUID()}`);
   const env = { ...process.env, GIT_INDEX_FILE: scratchIndex };
   try {
-    // Start from HEAD's tree, as the real index would: a file that is tracked but matches .gitignore
-    // is still part of the tree, and must not show up as deleted.
-    await git(["read-tree", "HEAD"], worktreePath, env);
+    // Start from a copy of the worktree's own index: it holds HEAD's tree (so a tracked file that
+    // matches .gitignore is still part of the tree, not "deleted") and each file's cached stat data,
+    // so `add -A` re-hashes only files that changed rather than every file in the repository.
+    // Conclave never stages anything, so that index never strays from HEAD. Without one, HEAD's tree.
+    await copyFile(await indexPathOf(worktreePath), scratchIndex).catch(() => git(["read-tree", "HEAD"], worktreePath, env));
     await git(["add", "-A"], worktreePath, env);
     const tree = await git(["write-tree"], worktreePath, env);
     return tree.trim();
   } finally {
     await rm(scratchIndex, { force: true });
   }
+}
+
+/** Where a worktree keeps its index (a linked worktree's lives under the main repository's .git). */
+const indexPaths = new Map<string, string>();
+async function indexPathOf(worktreePath: string): Promise<string> {
+  let path = indexPaths.get(worktreePath);
+  if (!path) {
+    path = resolve(worktreePath, (await git(["rev-parse", "--git-path", "index"], worktreePath)).trim());
+    indexPaths.set(worktreePath, path);
+  }
+  return path;
 }
 
 /** Diffs the base commit against a captured tree hash, covering the full change-set. */
@@ -359,13 +372,7 @@ export class ApplyFailedError extends Error {}
  */
 export async function applySnapshotChanges(input: { repository: string; baseCommit: string; branch: string; target: string; check?: boolean }): Promise<AppliedChange[]> {
   const { repository, baseCommit, branch, target } = input;
-  // NUL-separated and unquoted, so names with spaces, tabs or non-ASCII characters come back verbatim.
-  const statuses = (await git(["-c", "core.quotePath=false", "diff", "--name-status", "-z", "--no-renames", baseCommit, branch], repository)).split("\0");
-  const files: AppliedChange[] = [];
-  for (let index = 0; index + 1 < statuses.length; index += 2) {
-    const status = statuses[index]!;
-    files.push({ path: statuses[index + 1]!, change: status === "A" ? "added" : status === "D" ? "deleted" : "modified" });
-  }
+  const files = await diffTrees(repository, baseCommit, branch);
   if (files.length === 0) return [];
   // The patch's format is pinned (prefixes, no color, no external diff drivers) whatever the user's
   // git config says, so `apply -p1` reads it back exactly.
@@ -410,6 +417,36 @@ export async function applySnapshotChanges(input: { repository: string; baseComm
     await rm(backup, { recursive: true, force: true });
   }
   return files;
+}
+
+/**
+ * The files that differ between two trees (commits, branches, or tree hashes from computeTreeHash),
+ * NUL-separated and unquoted so names with spaces, tabs or non-ASCII characters come back verbatim.
+ */
+export async function diffTrees(cwd: string, from: string, to: string): Promise<AppliedChange[]> {
+  const statuses = (await git(["-c", "core.quotePath=false", "diff", "--name-status", "-z", "--no-renames", from, to], cwd)).split("\0");
+  const files: AppliedChange[] = [];
+  for (let index = 0; index + 1 < statuses.length; index += 2) {
+    const status = statuses[index]!;
+    files.push({ path: statuses[index + 1]!, change: status === "A" ? "added" : status === "D" ? "deleted" : "modified" });
+  }
+  return files;
+}
+
+/**
+ * Puts a worktree's files back as they were in `beforeTree` (from computeTreeHash), undoing
+ * `changes` (from diffTrees(before, after)): a file that appeared is removed, one that changed or
+ * disappeared is restored. Only the working files change, never the index or HEAD; gitignored files
+ * are in neither tree and are left alone.
+ */
+export async function restoreTree(worktreePath: string, beforeTree: string, changes: AppliedChange[]): Promise<void> {
+  for (const change of changes) {
+    if (change.change === "added") await rm(join(worktreePath, change.path), { force: true });
+  }
+  const restore = changes.filter((change) => change.change !== "added").map((change) => change.path);
+  if (restore.length === 0) return;
+  // Literal pathspecs from stdin, NUL-separated: a file named "*.js" restores that file alone.
+  await gitWithInput(["--literal-pathspecs", "restore", `--source=${beforeTree}`, "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul"], worktreePath, restore.join("\0"));
 }
 
 function gitWithInput(args: string[], cwd: string, input: string): Promise<string> {

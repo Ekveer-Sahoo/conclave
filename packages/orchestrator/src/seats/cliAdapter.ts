@@ -366,7 +366,11 @@ const bashRules = (prefix: string): string[] => [`Bash(${prefix})`, `Bash(${pref
 
 const AUDIT_ALLOWED_BASH = VERIFICATION_COMMAND_PREFIXES.flatMap(bashRules);
 
-/** Claude Code is the only seat CLI that runs the operator's Claude Code hooks, so only it needs the RTK forms. */
+/**
+ * Claude Code is the only seat CLI that runs the operator's Claude Code hooks, so only it needs the
+ * RTK forms. (Grok Build would run them too; Conclave switches that off for its seats, see
+ * GROK_ISOLATION_ENV.)
+ */
 const CLAUDE_ALLOWED_BASH = [...AUDIT_ALLOWED_BASH, ...RTK_REWRITTEN_PREFIXES.flatMap(bashRules)];
 
 /** Grok Build takes one rule per `--allow`, in the same `Bash(<glob>)` syntax as Claude Code. */
@@ -392,13 +396,42 @@ const GROK_AUDIT_DENY_ARGS = ["--deny", "Bash(touch*)", "--deny", "Bash(mkdir*)"
 /** Steers seats toward the one command-execution path this environment actually allows
  * (`node --test` against a checked-in test file). Appended to prompts rather than expanding
  * VERIFICATION_COMMAND_PREFIXES — arbitrary inline `node -e` stays denied; this just tells the
- * model what to do instead of leaving it to discover the denial by trial and error. */
-const VERIFICATION_GUIDANCE =
+ * model what to do instead of leaving it to discover the denial by trial and error. Only the
+ * executor may add a test: audits, votes and verifications are read-only, and an audit told to
+ * "add a test file" will try to (Grok Build did, through a shell redirect its own permission
+ * check let through). */
+const EXECUTE_VERIFICATION_GUIDANCE =
   "\n\nWhen verifying behavior, add or use a checked-in test file and run it with `node --test` " +
   "(e.g. `node --test path/to/file.test.js`). Do not run `node -e` or any other inline JavaScript " +
   "one-liner to check behavior — it is not permitted here and will be denied. In a Python repository " +
   "use `python3 -m unittest` (or `python3 -m pytest`) against checked-in tests instead; `python3 -c` and " +
   "running arbitrary scripts are likewise denied.";
+const AUDIT_VERIFICATION_GUIDANCE =
+  "\n\nThis is a read-only review: do not create, edit, move or delete any file, not even a temporary " +
+  "test, and do not redirect command output into a file. To verify behavior, run the repository's " +
+  "existing checked-in tests with `node --test` (e.g. `node --test path/to/file.test.js`), or with " +
+  "`python3 -m unittest` (or `python3 -m pytest`) in a Python repository. Do not run `node -e`, " +
+  "`python3 -c`, or any other inline one-liner or arbitrary script; they are denied. If no existing test " +
+  "covers what you need to check, say so in your verdict instead of writing one.";
+const verificationGuidance = (mode: "audit" | "execute") => (mode === "execute" ? EXECUTE_VERIFICATION_GUIDANCE : AUDIT_VERIFICATION_GUIDANCE);
+
+/**
+ * Grok Build loads the operator's Claude Code and Cursor setups by default: their hooks, MCP
+ * servers, skills, rules and instruction files. A council seat must answer from Conclave's prompt
+ * and the repository alone — the operator's hooks rewrite its commands (RTK) and record its
+ * activity, every MCP server starts on every call, and hundreds of skills crowd its context. These
+ * switch that compatibility off for seat processes only; the operator's own Grok sessions are
+ * untouched, and a repository's top-level CLAUDE.md is still read. (Grok's own installed plugins
+ * cannot be switched off per process, so those still load.)
+ */
+export const GROK_ISOLATION_ENV: Readonly<Record<string, string>> = Object.fromEntries(
+  ["CLAUDE", "CURSOR"].flatMap((vendor) => ["HOOKS", "MCPS", "SKILLS", "RULES", "AGENTS"].map((cell) => [`GROK_${vendor}_${cell}_ENABLED`, "0"])),
+);
+
+/** The environment a seat's CLI runs with: the operator's own, isolated where the CLI needs it. */
+export function seatEnv(seat: Pick<SeatConfig, "id" | "cliCommand">): NodeJS.ProcessEnv {
+  return cliKind(seat) === "grok" ? { ...process.env, ...GROK_ISOLATION_ENV } : process.env;
+}
 
 /** Structural (whole-token) prefix match, not substring — "rg" must not match inside "argument".
  * A seat that types the RTK form itself (`rtk git status`) ran the same verification command. */
@@ -451,7 +484,7 @@ export function commandFor(seat: SeatConfig, prompt: string, mode: "audit" | "ex
       // stream parsing ever proves unreliable against a live Claude Code release.
       const streamCapture = process.env.CONCLAVE_DISABLE_STREAM_CAPTURE !== "1";
       const outputArgs = streamCapture ? ["--output-format", "stream-json", "--verbose"] : ["--output-format", "json"];
-      const claudePrompt = `${prompt}${VERIFICATION_GUIDANCE}`;
+      const claudePrompt = `${prompt}${verificationGuidance(mode)}`;
       return mode === "execute"
         ? { command, args: ["-p", claudePrompt, ...outputArgs, "--json-schema", JSON_SCHEMA, "--permission-mode", "acceptEdits", "--allowedTools", ...CLAUDE_ALLOWED_BASH, ...modelArgs] }
         // Audits and votes must be read-only. The permission mode is pinned rather than inherited:
@@ -460,7 +493,7 @@ export function commandFor(seat: SeatConfig, prompt: string, mode: "audit" | "ex
         : { command, args: ["-p", claudePrompt, ...outputArgs, "--json-schema", JSON_SCHEMA, "--permission-mode", "dontAsk", "--tools", "Read,Glob,Grep,Bash", "--allowedTools", ...CLAUDE_ALLOWED_BASH, ...modelArgs] };
     }
     case "codex":
-      return { command, args: ["exec", "--sandbox", "read-only", "--color", "never", "--json", ...modelArgs, `${prompt}${VERIFICATION_GUIDANCE}${CODEX_JSON_INSTRUCTION}`] };
+      return { command, args: ["exec", "--sandbox", "read-only", "--color", "never", "--json", ...modelArgs, `${prompt}${verificationGuidance(mode)}${CODEX_JSON_INSTRUCTION}`] };
     case "antigravity": {
       // agy's --sandbox denies every command-tool call outright (no fine-grained allowlist like
       // Claude's --allowedTools exists at the CLI level; the only finer control is a permissions.allow
@@ -476,9 +509,10 @@ export function commandFor(seat: SeatConfig, prompt: string, mode: "audit" | "ex
     case "grok": {
       // streaming-messages-json is the Messages stream-json wire format: assistant tool_use blocks,
       // user tool_result blocks, and a closing `result` record carrying structured_output, usage,
-      // and cost. Memory and subagents are off so a seat's answer depends only on this prompt.
+      // and cost. Memory and subagents are off, and the process runs with GROK_ISOLATION_ENV, so a
+      // seat's answer depends only on this prompt and the repository.
       const common = [
-        "-p", `${prompt}${VERIFICATION_GUIDANCE}`,
+        "-p", `${prompt}${verificationGuidance(mode)}`,
         "--output-format", "streaming-messages-json",
         "--json-schema", JSON_SCHEMA,
         "--no-memory", "--no-subagents", "--disable-web-search",
@@ -789,7 +823,7 @@ async function invokeCliSeatOnce(input: CliInvocation): Promise<CliSeatOutcome> 
     const child = spawn(command, args, {
       cwd: input.cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: process.env,
+      env: seatEnv(input.seat),
       // Detached so this child leads its own process group; see killProcessTree.
       detached: process.platform !== "win32",
     });

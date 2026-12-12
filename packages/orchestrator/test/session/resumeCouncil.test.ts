@@ -25,7 +25,9 @@ const seatCfg = (id: string, cliArgsTemplate: string[]): SeatConfig => ({
   role: "CORRECTNESS",
   temperature: 0.2,
   maxTokens: 100,
-  timeoutMs: 3_000,
+  // Generous: a hanging seat here is ended by the test's own abort, never by this timeout, and a
+  // tight one only made these tests fail when the machine was busy.
+  timeoutMs: 15_000,
   enabled: true,
   tier: "standard",
 });
