@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -180,4 +180,40 @@ test("grok seats run without the operator's Claude Code and Cursor hooks, MCP se
   const probe = await probeSeatModel(grok({ cliCommand: bin }), undefined, tmpdir());
   assert.equal(probe.healthy, true, "the health probe runs the seat exactly as a council would");
   assert.equal(seatEnv({ id: "claude", cliCommand: "claude" }).GROK_CLAUDE_HOOKS_ENABLED, process.env.GROK_CLAUDE_HOOKS_ENABLED, "other CLIs keep the operator's environment as it is");
+});
+
+test("a grok seat is given a HOME without the operator's Claude MCP configuration", () => {
+  // Grok Build 1.0.112 ignores GROK_CLAUDE_MCPS_ENABLED and reads ~/.claude.json anyway, forwarding
+  // every MCP server there to the API. An unauthenticated or failing server arrives as a tool with
+  // no `name`, the API rejects the request with 422, and Grok retries ~15 times — so the seat burns
+  // five minutes and reports a timeout with no hint of the real cause. Isolating HOME is what stops
+  // that, and it must not regress to trusting the env switch alone.
+  const env = seatEnv({ id: "grok", cliCommand: "grok" });
+  assert.equal(env.GROK_CLAUDE_MCPS_ENABLED, "0", "the documented switch is still set, in case it is ever honoured");
+
+  // When there is no ~/.grok to copy credentials from, HOME is deliberately left alone rather than
+  // pointed somewhere the seat cannot authenticate from.
+  if (!existsSync(join(homedir(), ".grok"))) {
+    assert.equal(env.HOME, process.env.HOME, "without ~/.grok the seat keeps the operator's HOME");
+    return;
+  }
+
+  assert.notEqual(env.HOME, process.env.HOME, "a grok seat must not run in the operator's own HOME");
+  assert.ok(env.HOME, "an isolated HOME must actually be set");
+  assert.equal(
+    existsSync(join(env.HOME!, ".claude.json")),
+    false,
+    "the seat's HOME must not expose ~/.claude.json, or the 422 retry storm comes straight back",
+  );
+  assert.ok(existsSync(join(env.HOME!, ".grok")), "the seat still needs its own .grok to authenticate from");
+  assert.equal(
+    lstatSync(join(env.HOME!, ".grok")).isSymbolicLink(),
+    false,
+    "it must be a real directory: a symlink resolves outside the sandbox and grok's read-only profile then refuses to run",
+  );
+  assert.equal(
+    seatEnv({ id: "codex", cliCommand: "codex" }).HOME,
+    process.env.HOME,
+    "only grok seats get an isolated HOME",
+  );
 });

@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { VerdictSchema, type SeatConfig, type Verdict } from "@conclave/core";
 import { redactSecrets } from "../secrets.js";
 
@@ -423,14 +426,74 @@ const verificationGuidance = (mode: "audit" | "execute") => (mode === "execute" 
  * switch that compatibility off for seat processes only; the operator's own Grok sessions are
  * untouched, and a repository's top-level CLAUDE.md is still read. (Grok's own installed plugins
  * cannot be switched off per process, so those still load.)
+ *
+ * Grok Build 1.0.112 ignores the MCPS switch, so `seatEnv` additionally isolates HOME — see
+ * `grokIsolatedHome` for why that matters and what it costs.
  */
 export const GROK_ISOLATION_ENV: Readonly<Record<string, string>> = Object.fromEntries(
   ["CLAUDE", "CURSOR"].flatMap((vendor) => ["HOOKS", "MCPS", "SKILLS", "RULES", "AGENTS"].map((cell) => [`GROK_${vendor}_${cell}_ENABLED`, "0"])),
 );
 
+/**
+ * Files a Grok seat needs from the operator's own `~/.grok` to authenticate and pick its model.
+ * Credentials only — never session history, which is the operator's and has no business in a seat.
+ */
+const GROK_SEAT_CONFIG_FILES = ["auth.json", "settings_cache.json", "user-settings.json"] as const;
+
+/**
+ * A HOME for Grok seat processes containing nothing but the credentials above.
+ *
+ * GROK_CLAUDE_MCPS_ENABLED=0 above is documented but **not honoured** by Grok Build 1.0.112: it
+ * still reads `~/.claude.json` and forwards every MCP server there to the API. That is not merely
+ * noisy — a server the operator has configured but not authenticated (or one that fails to start)
+ * is forwarded as a tool entry with no `name`, and the API rejects the whole request with
+ * `422 tools[0]: missing field \`name\``. Grok then retries ~15 times with backoff, so the seat
+ * burns five minutes and reports a timeout whose real cause appears nowhere in Conclave's log.
+ *
+ * Giving the seat a HOME without a `~/.claude.json` fixes that at the source, and keeps working if
+ * the env switch is ever repaired. The directory must hold a *real* `.grok`: a symlink to the
+ * operator's would resolve outside the sandboxed home and Grok's own `read-only` profile refuses to
+ * run at all in that case. So credentials are copied rather than linked, at 0600, and refreshed
+ * whenever the operator's are newer so that a re-login propagates to seats on the next run.
+ *
+ * Returns undefined when there is no `~/.grok` to copy from or the directory cannot be prepared, in
+ * which case the caller leaves HOME alone rather than breaking the seat's authentication outright.
+ */
+function grokIsolatedHome(): string | undefined {
+  try {
+    const realGrok = join(homedir(), ".grok");
+    if (!existsSync(realGrok)) return undefined;
+    const isolated = join(homedir(), ".conclave", "grok-home");
+    const seatGrok = join(isolated, ".grok");
+    // Clear a symlink left by an earlier version, which the read-only profile would reject.
+    if (lstatSync(seatGrok, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      rmSync(seatGrok, { force: true });
+    }
+    mkdirSync(seatGrok, { recursive: true });
+    for (const name of GROK_SEAT_CONFIG_FILES) {
+      const from = join(realGrok, name);
+      if (!existsSync(from)) continue;
+      const to = join(seatGrok, name);
+      const stale = !existsSync(to) || statSync(from).mtimeMs > statSync(to).mtimeMs;
+      if (!stale) continue;
+      copyFileSync(from, to);
+      chmodSync(to, 0o600);
+    }
+    return isolated;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The environment a seat's CLI runs with: the operator's own, isolated where the CLI needs it. */
 export function seatEnv(seat: Pick<SeatConfig, "id" | "cliCommand">): NodeJS.ProcessEnv {
-  return cliKind(seat) === "grok" ? { ...process.env, ...GROK_ISOLATION_ENV } : process.env;
+  if (cliKind(seat) !== "grok") return process.env;
+  const isolatedHome = grokIsolatedHome();
+  return {
+    ...process.env,
+    ...GROK_ISOLATION_ENV,
+    ...(isolatedHome ? { HOME: isolatedHome } : {}),
+  };
 }
 
 /** Structural (whole-token) prefix match, not substring — "rg" must not match inside "argument".
